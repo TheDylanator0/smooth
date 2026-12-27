@@ -130,6 +130,18 @@ struct Held {
 }
 
 impl Machine {
+    /// Ordinary typing is none of our business: a key is looked at only if it can begin a shortcut, if Win or Alt is
+    /// already down, or if its press was kept from Windows and its release has to be too.
+    fn concerns(&self, vk: u16) -> bool {
+        begins(vk) || self.win || self.alt || self.eaten[vk as usize & 255]
+    }
+    /// Other keys come and go unseen, so when one matters it is Windows that knows whether it was down before.
+    fn catch_up(&mut self, vk: u16, down: bool, held: bool) {
+        let i = vk as usize & 255;
+        if down && !begins(vk) && !self.eaten[i] {
+            self.down[i] = held;
+        }
+    }
     /// Some releases never arrive: after Win+L they go to the lock screen, and a program
     /// running as administrator keeps its keys to itself. Without this the letters typed next
     /// would be taken for shortcuts.
@@ -303,6 +315,13 @@ impl Machine {
     }
 }
 
+/// Keys that shortcuts of the shell begin with, or that are one on their own.
+fn begins(vk: u16) -> bool {
+    let win_alt = matches!(VIRTUAL_KEY(vk), VK_LWIN | VK_RWIN | VK_LMENU | VK_RMENU | VK_MENU);
+    let with = matches!(VIRTUAL_KEY(vk), VK_LCONTROL | VK_RCONTROL | VK_CONTROL | VK_LSHIFT | VK_RSHIFT | VK_SHIFT);
+    win_alt || with || matches!(VIRTUAL_KEY(vk), VK_ESCAPE | VK_SNAPSHOT | VK_VOLUME_UP | VK_VOLUME_DOWN | VK_VOLUME_MUTE)
+}
+
 /// The shortcuts of Windows that the shell can carry out by itself.
 fn native(v: VIRTUAL_KEY, shift: bool) -> bool {
     if shift {
@@ -342,7 +361,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if code == HC_ACTION as i32 {
             let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
-            if k.dwExtraInfo != OURS {
+            if k.dwExtraInfo != OURS && (SWITCHING.load(Relaxed) || STATE.with_borrow(|(m, _)| m.concerns(k.vkCode as u16))) {
                 let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let injected = k.flags.contains(LLKHF_INJECTED);
                 let on = On {
@@ -370,6 +389,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                             p(Key::SwitchDone);
                         }
                     }
+                    m.catch_up(k.vkCode as u16, down, held(v));
                     let v = m.step(k.vkCode as u16, down, &on, k.time, injected);
                     if v.key == Some(Key::Native(VK_S.0, true)) {
                         SNIP.store(GetTickCount64(), Relaxed);
@@ -444,6 +464,21 @@ mod tests {
     const ALT: u16 = VK_LMENU.0;
     const TAB: u16 = VK_TAB.0;
 
+    #[test]
+    fn typing_is_not_looked_at() {
+        let mut m = Machine::default();
+        for vk in (VK_0.0..=VK_9.0).chain(VK_A.0..=VK_Z.0).chain([VK_SPACE.0, VK_RETURN.0, VK_BACK.0, TAB]) {
+            assert!(!m.concerns(vk), "{vk}");
+        }
+        // Capitals and Ctrl+C are typing too.
+        run(&mut m, &ALL, &[(VK_LSHIFT.0, true), (VK_LCONTROL.0, true)]);
+        assert!(!m.concerns(VK_C.0));
+        run(&mut m, &ALL, &[(VK_LSHIFT.0, false), (VK_LCONTROL.0, false), (LWIN, true)]);
+        assert!(m.concerns(VK_V.0));
+        // Its press was kept from Windows, so its release is too, even after Win.
+        run(&mut m, &ALL, &[(VK_V.0, true), (LWIN, false)]);
+        assert!(m.concerns(VK_V.0) && !m.concerns(VK_A.0));
+    }
     #[test]
     fn win_alone_opens_start_and_hides_it_from_windows() {
         let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (LWIN, true), (LWIN, false)]);
